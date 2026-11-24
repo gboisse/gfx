@@ -11034,6 +11034,14 @@ private:
         LPSTR error_text = nullptr;
         DWORD const result = FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_ALLOCATE_BUFFER, nullptr, reason,
                 MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), reinterpret_cast<LPSTR>(&error_text), 0, nullptr);
+        if(result > 0)
+        {
+            GFX_PRINT_ERROR(
+                kGfxResult_DeviceError, "Device error \"%s\", DXGI_ERROR code: 0x%X", error_text, reason);
+            LocalFree(error_text);
+        }
+        else
+            GFX_PRINT_ERROR(kGfxResult_DeviceError, "Device error, DXGI_ERROR code: 0x%X", reason);
         if(dx_timing_capture_ != nullptr)
             dx_timing_capture_->stop(); // deliver the events leading up to the device removal
         reportDREDOutput();
@@ -11042,13 +11050,6 @@ private:
             command_list_->Release();
             command_list_ = nullptr;
         }
-        if(result > 0)
-        {
-            GFX_PRINT_ERROR(kGfxResult_DeviceError, "Device error \"%s\", DXGI_ERROR code: 0x%X", error_text, reason);
-            LocalFree(error_text);
-        }
-        else
-            GFX_PRINT_ERROR(kGfxResult_DeviceError, "Device error, DXGI_ERROR code: 0x%X", reason);
         return GFX_SET_ERROR(kGfxResult_DeviceError, "Device failed");
     }
 };
