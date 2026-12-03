@@ -518,7 +518,7 @@ class GfxInternal
     uint32_t window_height_ = 0;
     uint32_t max_frames_in_flight_ = 0;
 
-    ID3D12Device *device_ = nullptr;
+    ID3D12Device16 *device_ = nullptr;
     IDXGIAdapter1 *adapter_ = nullptr;
     ID3D12Device5 *dxr_device_ = nullptr;
     ID3D12Device2 *mesh_device_ = nullptr;
@@ -539,6 +539,7 @@ class GfxInternal
     bool cache_shaders_ = false;
     bool experimental_shaders_ = false;
     bool dred_enabled_ = false;
+    bool extended_pix_markers_ = false;
     bool device_lost_reported_ = false;
     std::unique_ptr<GfxDxTimingCapture> dx_timing_capture_;
     IDxcUtils *dxc_utils_ = nullptr;
@@ -1619,6 +1620,53 @@ public:
             dx_timing_capture_ = nullptr;
     }
 
+    // Must be called before any command queue or command list gets created, as only the ones created
+    // afterwards forward their PIX markers to the driver.
+    void enableDumpFiles()
+    {
+        ID3D12DeviceDumpFile *dump_file = nullptr;
+        D3D12_FEATURE_DATA_DUMP_FILE dump_file_support = {};
+        if(!SUCCEEDED(device_->QueryInterface(IID_PPV_ARGS(&dump_file))))
+            GFX_PRINT_WARNING("Unable to get D3D12 dump file interface, no DirectX dump file will be retained on device loss");
+        else if(!SUCCEEDED(device_->CheckFeatureSupport1(D3D12_FEATURE_DUMP_FILE, &dump_file_support, sizeof(dump_file_support), D3D12_SDK_VERSION)) || !dump_file_support.SupportedByOS)
+            GFX_PRINT_WARNING("DirectX dump files are not supported by this version of Windows, none will be written on device loss");
+        else
+        {
+            dump_file->RetainDumpFile(true);    // dump files are otherwise deleted once the device loss is processed
+            D3D12_DUMPFILEBEGINCALLBACK const begin_callback = [](UINT64) -> UINT { return 1; }; // always write the dump file
+            // Runs on a runtime thread while the device loss is processed, so must neither reference the device nor call into D3D12
+            D3D12_DUMPFILEENDCALLBACK const end_callback = [](wchar_t const *dump_path)
+            {
+                int32_t const size = (dump_path != nullptr ? WideCharToMultiByte(CP_UTF8, 0, dump_path, -1, nullptr, 0, nullptr, nullptr) : 0);
+                if(size <= 0)
+                    return;
+                std::string path((size_t)size, '\0');
+                WideCharToMultiByte(CP_UTF8, 0, dump_path, -1, path.data(), size, nullptr, nullptr);
+                GFX_PRINTLN("DirectX dump file written to `%s'", path.c_str());
+            };
+            dump_file->SetDumpFileCallbacks(begin_callback, end_callback);
+            // Request driver data with medium overhead and event markers, falling back to no overhead on drivers that do
+            // not support it as only the highest requested overhead level is used
+            UINT const driver_options = dump_file_support.DumpFileDriverOptionsMask & (D3D12_DUMP_FILE_DRIVER_OPTION_NO_OVERHEAD |
+                D3D12_DUMP_FILE_DRIVER_OPTION_MEDIUM_OVERHEAD | D3D12_DUMP_FILE_DRIVER_OPTION_EVENT_MARKERS);
+            if(driver_options != 0 && !SUCCEEDED(dump_file->ConfigureDumpFile((D3D12_DUMP_FILE_DRIVER_OPTIONS)driver_options)))
+                GFX_PRINT_WARNING("Unable to configure DirectX dump files, they will not contain the requested driver data");
+        }
+        if(dump_file != nullptr)
+            dump_file->Release();
+
+        // Extended PIX markers forward the PIX markers and object names to the driver, so that they are included
+        // in the dump files, as well as in RGP and RGD captures on AMD hardware
+        ID3D12DeviceTools2 *device_tools = nullptr;
+        D3D12_FEATURE_DATA_USER_DEFINED_ANNOTATION annotation_support = {};
+        if(!SUCCEEDED(device_->CheckFeatureSupport1(D3D12_FEATURE_USER_DEFINED_ANNOTATION, &annotation_support, sizeof(annotation_support), D3D12_SDK_VERSION)) ||
+           !annotation_support.Supported || !SUCCEEDED(device_->QueryInterface(IID_PPV_ARGS(&device_tools))))
+            return; // the driver does not support extended PIX markers
+        if(SUCCEEDED(device_tools->SetUserDefinedAnnotationMode(D3D12_USER_DEFINED_ANNOTATION_MODE_DRIVER_RETAIL)))
+            extended_pix_markers_ = true;
+        device_tools->Release();
+    }
+
     GfxResult initializeDevice(GfxCreateContextFlags flags, IDXGIAdapter *adapter, IDXGIFactory1 *factory)
     {
         if(GetD3D12SDKVersion() != GFX_AGILITY_VERSION)
@@ -1634,6 +1682,12 @@ public:
                 if((flags & kGfxCreateContextFlag_EnableGPUBasedValidation) != 0)
                     debug_controller->SetEnableGPUBasedValidation(true);
                 debug_controller->SetEnableSynchronizedCommandQueueValidation(true);
+                ID3D12Debug7 *debug_controller7 = nullptr;
+                if(SUCCEEDED(debug_controller->QueryInterface(IID_PPV_ARGS(&debug_controller7))))
+                {
+                    debug_controller7->SetEnableDriverReportedMessages(true);   // the driver reports issues found by its own validation through the info queue
+                    debug_controller7->Release();
+                }
                 debug_controller->Release();
             }
         }
@@ -1773,6 +1827,9 @@ public:
             }
         }
 
+        if((flags & kGfxCreateContextFlag_EnableDRED) != 0)
+            enableDumpFiles();
+
         D3D12_COMMAND_QUEUE_DESC
         queue_desc      = {};
         queue_desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
@@ -1822,7 +1879,7 @@ public:
 
     GfxResult initialize(ID3D12Device *device, uint32_t max_frames_in_flight, GfxContext &context)
     {
-        if(!device)
+        if(!device || !SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&device_))))  // retains the device
             return GFX_SET_ERROR(kGfxResult_InvalidParameter, "An invalid D3D12 device was supplied");
         IDXGIFactory4 *factory = nullptr;
         if(!SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))
@@ -1831,12 +1888,10 @@ public:
         if(!SUCCEEDED(factory->EnumAdapterByLuid(device->GetAdapterLuid(), IID_PPV_ARGS(&adapter_))))
             return GFX_SET_ERROR(kGfxResult_InternalError, "Unable to find interop adapter");
 
-        device_ = device;
         is_interop_ = true;
         max_frames_in_flight_ = GFX_MAX(max_frames_in_flight, 1u);
         device->QueryInterface(IID_PPV_ARGS(&dxr_device_));
         device->QueryInterface(IID_PPV_ARGS(&mesh_device_));
-        device->AddRef();   // retain device
         factory->Release();
 
         D3D12_COMMAND_QUEUE_DESC
@@ -1854,13 +1909,13 @@ public:
     GfxResult initializeCommon(GfxContext &context)
     {
         D3D12_FEATURE_DATA_D3D12_OPTIONS5 rt_features = {};
-        device_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &rt_features, sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS5));
+        device_->CheckFeatureSupport1(D3D12_FEATURE_D3D12_OPTIONS5, &rt_features, sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS5), D3D12_SDK_VERSION);
         if(rt_features.RaytracingTier < D3D12_RAYTRACING_TIER_1_1) { if(dxr_device_ != nullptr) dxr_device_->Release(); dxr_device_ = nullptr; }
         if(dxr_device_ == nullptr && dxr_command_list_ != nullptr) { dxr_command_list_->Release(); dxr_command_list_ = nullptr; }
         opacity_micromaps_supported_ = rt_features.RaytracingTier >= D3D12_RAYTRACING_TIER_1_2;
 
         D3D12_FEATURE_DATA_D3D12_OPTIONS7 mesh_features = {};
-        device_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &mesh_features, sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS7));
+        device_->CheckFeatureSupport1(D3D12_FEATURE_D3D12_OPTIONS7, &mesh_features, sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS7), D3D12_SDK_VERSION);
         if(mesh_features.MeshShaderTier < D3D12_MESH_SHADER_TIER_1) { if(mesh_device_ != nullptr) mesh_device_->Release(); mesh_device_ = nullptr; }
         if(mesh_device_ == nullptr && mesh_command_list_ != nullptr) { mesh_command_list_->Release(); mesh_command_list_ = nullptr; }
 
@@ -4607,7 +4662,7 @@ public:
         if(transition)
             submitPipelineBarriers();
         D3D12_FEATURE_DATA_D3D12_OPTIONS13 features = {};   // feature check
-        device_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS13, &features, sizeof(features));
+        device_->CheckFeatureSupport1(D3D12_FEATURE_D3D12_OPTIONS13, &features, sizeof(features), D3D12_SDK_VERSION);
         bool unrestricted_pitch = features.UnrestrictedBufferTextureCopyPitchSupported;
         for(uint32_t mip_level = 0; mip_level < dst.mip_levels; ++mip_level)
         {
@@ -5335,12 +5390,38 @@ public:
         return kGfxResult_NoError;
     }
 
+    // The patched PIX header also pushes the markers through the RGP marker extension; hide it while the driver
+    // receives the markers with extended PIX markers, as RGP and RGD captures would otherwise show them twice.
+    class AmdMarkerExtensionBypass
+    {
+        GFX_NON_COPYABLE(AmdMarkerExtensionBypass);
+        bool const bypass_;
+        IAmdExtD3DDevice1 *const amd_ext_device_;
+        bool const check_amd_driver_;
+
+    public:
+        AmdMarkerExtensionBypass(bool bypass) : bypass_(bypass), amd_ext_device_(tls_pAmdExtDeviceObject), check_amd_driver_(tls_checkAmdDriver)
+        {
+            if(!bypass_) return;
+            tls_pAmdExtDeviceObject = nullptr;
+            tls_checkAmdDriver = false;
+        }
+
+        ~AmdMarkerExtensionBypass()
+        {
+            if(!bypass_) return;
+            tls_pAmdExtDeviceObject = amd_ext_device_;
+            tls_checkAmdDriver = check_amd_driver_;
+        }
+    };
+
     GfxResult encodeBeginEvent(uint64_t color, char const *format, va_list args)
     {
         char buffer[4096];
         if(command_list_ == nullptr)
             return GFX_SET_ERROR(kGfxResult_InvalidOperation, "Cannot encode without a valid command list");
         vsnprintf(buffer, sizeof(buffer), format, args);
+        AmdMarkerExtensionBypass const amd_ext_bypass(extended_pix_markers_);
         IAmdExtD3DDevice1 *amd_ext_device = tls_pAmdExtDeviceObject;
         PIXBeginEvent(command_list_, color, buffer);
         if(amd_ext_device == nullptr && tls_pAmdExtDeviceObject != nullptr)
@@ -5352,6 +5433,7 @@ public:
     {
         if(command_list_ == nullptr)
             return GFX_SET_ERROR(kGfxResult_InvalidOperation, "Cannot encode without a valid command list");
+        AmdMarkerExtensionBypass const amd_ext_bypass(extended_pix_markers_);
         IAmdExtD3DDevice1 *amd_ext_device = tls_pAmdExtDeviceObject;
         PIXEndEvent(command_list_);
         if(amd_ext_device == nullptr && tls_pAmdExtDeviceObject != nullptr)
@@ -11161,6 +11243,14 @@ private:
         LPSTR error_text = nullptr;
         DWORD const result = FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_ALLOCATE_BUFFER, nullptr, reason,
                 MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), reinterpret_cast<LPSTR>(&error_text), 0, nullptr);
+        if(result > 0)
+        {
+            GFX_PRINT_ERROR(
+                kGfxResult_DeviceError, "Device error \"%s\", DXGI_ERROR code: 0x%X", error_text, reason);
+            LocalFree(error_text);
+        }
+        else
+            GFX_PRINT_ERROR(kGfxResult_DeviceError, "Device error, DXGI_ERROR code: 0x%X", reason);
         if(dx_timing_capture_ != nullptr)
             dx_timing_capture_->stop(); // deliver the events leading up to the device removal
         reportDREDOutput();
@@ -11169,13 +11259,6 @@ private:
             command_list_->Release();
             command_list_ = nullptr;
         }
-        if(result > 0)
-        {
-            GFX_PRINT_ERROR(kGfxResult_DeviceError, "Device error \"%s\", DXGI_ERROR code: 0x%X", error_text, reason);
-            LocalFree(error_text);
-        }
-        else
-            GFX_PRINT_ERROR(kGfxResult_DeviceError, "Device error, DXGI_ERROR code: 0x%X", reason);
         return GFX_SET_ERROR(kGfxResult_DeviceError, "Device failed");
     }
 };
