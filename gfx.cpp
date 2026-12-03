@@ -879,6 +879,7 @@ class GfxInternal
         std::vector<D3D12_RAYTRACING_OPACITY_MICROMAP_FORMAT> formats_;
     };
     bool opacity_micromaps_supported_ = false;
+    bool opacity_micromaps_enabled_ = false;
 
     struct Geometry
     {
@@ -2461,6 +2462,22 @@ public:
         return opacity_micromaps_supported_;
     }
 
+    inline bool isOpacityMicromapEnabled() const
+    {
+        return opacity_micromaps_enabled_ && opacity_micromaps_supported_;
+    }
+
+    GfxResult setOpacityMicromapSupport(bool enable)
+    {
+        if(enable && !opacity_micromaps_supported_)
+        {
+            GFX_PRINT_WARNING("Opacity micromaps are not supported by the device and will be ignored");
+            return kGfxResult_NoError;
+        }
+        opacity_micromaps_enabled_ = enable;
+        return kGfxResult_NoError;
+    }
+
     inline bool isDxTimingCaptureEnabled() const
     {
         return (dx_timing_capture_ != nullptr ? true : false);
@@ -3915,7 +3932,7 @@ public:
         char const last_char = file_path[strlen(file_path) - 1];
         char const *path_separator = (last_char == '/' || last_char == '\\' ? "" : "/");
         GFX_SNPRINTF(program.name, sizeof(program.name), "%s%s%s", file_path, path_separator, file_name);
-        shader_model = (shader_model != nullptr ? shader_model : dxr_device_ != nullptr ? "6_8" : "6_0");
+        shader_model = (shader_model != nullptr ? shader_model : dxr_device_ != nullptr ? "6_9" : "6_0");
         program.handle = program_handles_.allocate_handle();
         Program &gfx_program = programs_.insert(program);
         gfx_program.shader_model_ = shader_model;
@@ -3934,7 +3951,7 @@ public:
             GFX_SNPRINTF(program.name, sizeof(program.name), "%s", name);
         else
             GFX_SNPRINTF(program.name, sizeof(program.name), "gfx_Program%llu", program.handle);
-        shader_model = (shader_model != nullptr ? shader_model : dxr_device_ != nullptr ? "6_8" : "6_0");
+        shader_model = (shader_model != nullptr ? shader_model : dxr_device_ != nullptr ? "6_9" : "6_0");
         Program &gfx_program = programs_.insert(program);
         gfx_program.shader_model_ = shader_model;
         gfx_program.file_path_ = (name != nullptr ? name : program.name);
@@ -10283,6 +10300,8 @@ private:
 
         std::vector<LPCWSTR> shader_args;
         shader_args.push_back(wshader_file.data());
+        if(isOpacityMicromapEnabled())
+            shader_args.push_back(L"-DGFX_ENABLE_OPACITY_MICROMAPS");
         if(dxr_device_ != nullptr)
             shader_args.push_back(L"-enable-16bit-types");
         shader_args.push_back(L"-I"); shader_args.push_back(L".");
@@ -11404,6 +11423,20 @@ bool gfxIsOpacityMicromapSupported(GfxContext context)
     GfxInternal *gfx = GfxInternal::GetGfx(context);
     if(!gfx) return false;  // invalid context
     return gfx->isOpacityMicromapSupported();
+}
+
+GfxResult gfxSetOpacityMicromapSupport(GfxContext context, bool enable)
+{
+    GfxInternal *gfx = GfxInternal::GetGfx(context);
+    if(!gfx) return kGfxResult_InvalidParameter;
+    return gfx->setOpacityMicromapSupport(enable);
+}
+
+bool gfxIsOpacityMicromapEnabled(GfxContext context)
+{
+    GfxInternal *gfx = GfxInternal::GetGfx(context);
+    if(!gfx) return false;
+    return gfx->isOpacityMicromapEnabled();
 }
 
 bool gfxIsInteropContext(GfxContext context)

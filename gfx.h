@@ -87,6 +87,8 @@ HWND           gfxGetWindowHandle(GfxContext context);
 bool gfxIsRaytracingSupported(GfxContext context);
 bool gfxIsMeshShaderSupported(GfxContext context);
 bool gfxIsOpacityMicromapSupported(GfxContext context);
+GfxResult gfxSetOpacityMicromapSupport(GfxContext context, bool enable);
+bool gfxIsOpacityMicromapEnabled(GfxContext context);
 bool gfxIsInteropContext(GfxContext context);
 bool gfxIsDxTimingCaptureEnabled(GfxContext context);   // whether DRED is capturing resources through ETW (requires administrator or Performance Log Users rights)
 
