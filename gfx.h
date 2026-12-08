@@ -227,6 +227,7 @@ enum GfxBuildBottomLevelASFlag
     kGfxBuildBottomLevelASFlag_FastTrace = 1 << 2,
     kGfxBuildBottomLevelASFlag_FastBuild = 1 << 3,
     kGfxBuildBottomLevelASFlag_MinMemory = 1 << 4,
+    kGfxBuildBottomLevelASFlag_Pooled = 1 << 5, // Suballocate the BVH from shared chunks instead of one D3D12 resource per BLAS (avoids the 64KiB minimum per allocation when building many small BLASes)
 };
 typedef uint32_t GfxBuildBottomLevelASFlags;
 
@@ -242,6 +243,7 @@ GfxGeometry const *gfxBottomLevelAccelerationStructureGetGeometries(GfxContext c
 
 GfxResult gfxBottomLevelAccelerationStructureCompact(GfxContext context, GfxBottomLevelAccelerationStructure blas);
 uint64_t gfxBottomLevelAccelerationStructureGetDataSize(GfxContext context, GfxBottomLevelAccelerationStructure blas); // in bytes
+uint64_t gfxBottomLevelAccelerationStructureGetGpuAddress(GfxContext context, GfxBottomLevelAccelerationStructure blas);
 
 GfxResult gfxBuildBottomLevelAccelerationStructures(GfxContext context, GfxBottomLevelAccelerationStructure const *blases, GfxBuildBottomLevelASFlags const *flags, uint32_t blas_count);
 GfxResult gfxUpdateBottomLevelAccelerationStructures(GfxContext context, GfxBottomLevelAccelerationStructure const *blases, uint32_t blas_count);
@@ -279,6 +281,7 @@ GfxTopLevelAccelerationStructureInstance const *gfxTopLevelAccelerationStructure
 GfxResult gfxTopLevelAccelerationStructureBuild(GfxContext context, GfxTopLevelAccelerationStructure tlas);
 GfxResult gfxTopLevelAccelerationStructureUpdate(GfxContext context, GfxTopLevelAccelerationStructure tlas);
 uint64_t gfxTopLevelAccelerationStructureGetDataSize(GfxContext context, GfxTopLevelAccelerationStructure tlas); // in bytes
+GfxResult gfxTopLevelAccelerationStructureSetGpuInstances(GfxContext context, GfxTopLevelAccelerationStructure tlas, GfxBuffer instance_descs, uint32_t instance_count);
 
 //!
 //! Draw state manipulation.
