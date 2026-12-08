@@ -24,6 +24,7 @@ SOFTWARE.
 
 #include <map>                  // std::map
 #include <deque>                // std::deque
+#include <unordered_set>        // std::unordered_set
 #include <memory>               // std::unique_ptr
 #include <direct.h>             // _mkdir()
 #include <aclapi.h>             // SetEntriesInAcl()
@@ -574,8 +575,12 @@ class GfxInternal
     bool force_install_vertex_buffer_ = false;
     bool force_install_draw_id_buffer_ = false;
     GfxBuffer raytracing_scratch_buffer_ = {};
+    GfxBuffer blas_pool_buffer_ = {};
+    uint64_t blas_pool_cursor_ = 0;
+    static constexpr uint64_t kBlasPoolChunkSize = 32ull << 20;
     GfxBuffer *constant_buffer_pool_ = nullptr;
     uint64_t *constant_buffer_pool_cursors_ = nullptr;
+    std::unordered_set<ID3D12Resource *> asserted_resources_;
 
     struct RenderTarget
     {
@@ -941,6 +946,10 @@ class GfxInternal
         GfxBuffer bvh_buffer_ = {};
         uint64_t bvh_data_size_ = 0;
         std::vector<GfxTopLevelAccelerationStructureInstance> instances_;
+        GfxBuffer gpu_instances_ = {}; // Owned by the user (gfxTopLevelAccelerationStructureSetGpuInstances())
+        uint32_t gpu_instance_count_ = 0;
+        GfxBuffer instance_desc_buffer_ = {}; // CPU instance descs followed by a copy of the GPU ones
+        uint32_t built_instance_desc_count_ = 0;
     };
     GfxArray<TopLevelAccelerationStructure> top_level_acceleration_structures_;
     GfxHandles top_level_acceleration_structure_handles_;
@@ -2040,6 +2049,9 @@ public:
         texture_upload_buffer_ = {};
         destroyBuffer(raytracing_scratch_buffer_);
         raytracing_scratch_buffer_ = {};
+        destroyBuffer(blas_pool_buffer_);
+        blas_pool_buffer_ = {};
+        blas_pool_cursor_ = 0;
         destroyBuffer(sort_scratch_buffer_);
         sort_scratch_buffer_ = {};
 
@@ -3228,6 +3240,22 @@ public:
         return kGfxResult_NoError;
     }
 
+    uint64_t getBottomLevelAccelerationStructureGpuAddress(GfxBottomLevelAccelerationStructure const &blas)
+    {
+        if(!blas.handle)
+            return 0;
+        if(!bottom_level_acceleration_structure_handles_.has_handle(blas.handle))
+        {
+            GFX_PRINT_ERROR(kGfxResult_InvalidParameter, "Cannot get the GPU address of an invalid bottom level acceleration structure object");
+            return 0;
+        }
+        BottomLevelAccelerationStructure const &gfx_blas = bottom_level_acceleration_structures_[blas];
+        if(!buffer_handles_.has_handle(gfx_blas.bvh_buffer_.handle))
+            return 0;
+        Buffer const &gfx_buffer = buffers_[gfx_blas.bvh_buffer_];
+        return gfx_buffer.resource_->GetGPUVirtualAddress() + gfx_buffer.data_offset_;
+    }
+
     uint64_t getBottomLevelAccelerationStructureDataSize(GfxBottomLevelAccelerationStructure const &blas)
     {
         if(!blas.handle)
@@ -3246,6 +3274,26 @@ public:
         return gfx_blas.bvh_data_size_;
     }
 
+    GfxBuffer allocateBottomLevelAccelerationStructureMemory(uint64_t size, bool pooled)
+    {
+        if(!pooled)
+            return createBuffer(size, nullptr, kGfxCpuAccess_None, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
+        uint64_t const aligned_size = GFX_ALIGN(size, (uint64_t)D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT);
+        if(!blas_pool_buffer_ || blas_pool_cursor_ + aligned_size > blas_pool_buffer_.size)
+        {
+            destroyBuffer(blas_pool_buffer_);
+            blas_pool_buffer_ = createBuffer(GFX_MAX(aligned_size, kBlasPoolChunkSize), nullptr, kGfxCpuAccess_None, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
+            blas_pool_cursor_ = 0;
+            if(!blas_pool_buffer_)
+                return blas_pool_buffer_;
+            GFX_SNPRINTF(blas_pool_buffer_.name, sizeof(blas_pool_buffer_.name), "%s", "gfx_BlasPool");
+            SetObjectName(buffers_[blas_pool_buffer_], blas_pool_buffer_.name);
+        }
+        GfxBuffer const range = createBufferRange(blas_pool_buffer_, blas_pool_cursor_, aligned_size);
+        blas_pool_cursor_ += aligned_size;
+        return range;
+    }
+
     GfxResult bottomLevelAccelerationStructureBuild(GfxBottomLevelAccelerationStructure const *blases, GfxBuildBottomLevelASFlags const *flags, uint32_t blas_count, bool update)
     {
         if(dxr_device_ == nullptr || dxr_command_list_ == nullptr)
@@ -3262,6 +3310,8 @@ public:
                 return GFX_SET_ERROR(kGfxResult_InvalidOperation, "Cannot update a non-updateable bottom level acceleration structure object");
             if(update && gfx_blas.state_ != BottomLevelAccelerationStructure::kState_Built)
                 return GFX_SET_ERROR(kGfxResult_InvalidOperation, "Cannot update a bottom level acceleration structure object that has not yet been built");
+            if(!update && (flags[i] & kGfxBuildBottomLevelASFlag_Pooled) != 0 && (flags[i] & kGfxBuildBottomLevelASFlag_Compact) != 0)
+                return GFX_SET_ERROR(kGfxResult_InvalidParameter, "Cannot combine `Pooled' and `Compact' bottom level acceleration structure build flags");
             for(GfxGeometry const &geometry : gfx_blas.geometries_)
             {
                 if(!geometry_handles_.has_handle(geometry.handle))
@@ -3374,7 +3424,7 @@ public:
             {
                 destroyBuffer(bvh_buffer);
                 blas_inputs.Flags &= ~D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
-                bvh_buffer = createBuffer(bvh_data_size, nullptr, kGfxCpuAccess_None, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
+                bvh_buffer = allocateBottomLevelAccelerationStructureMemory(bvh_data_size, (gfx_blas.build_flags_ & kGfxBuildBottomLevelASFlag_Pooled) != 0);
                 if(!bvh_buffer)
                     return GFX_SET_ERROR(kGfxResult_OutOfMemory, "Unable to create bottom level acceleration structure buffer");
             }
@@ -3414,7 +3464,8 @@ public:
             BottomLevelAccelerationStructure &gfx_blas = bottom_level_acceleration_structures_[blas];
             GfxBuffer &bvh_buffer = gfx_blas.bvh_buffer_;
             Buffer &gfx_buffer = buffers_[bvh_buffer];
-            SetObjectName(gfx_buffer, blas.getName());
+            if((gfx_blas.build_flags_ & kGfxBuildBottomLevelASFlag_Pooled) == 0)
+                SetObjectName(gfx_buffer, blas.getName()); // keep the pool's name
             D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS const &blas_inputs = batch_build_inputs_[i];
             D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build_desc = {};
             build_desc.DestAccelerationStructureData = gfx_buffer.resource_->GetGPUVirtualAddress() + gfx_buffer.data_offset_;
@@ -3626,6 +3677,26 @@ public:
         return top_level_acceleration_structures_[tlas].instances_.data();
     }
 
+    GfxResult topLevelAccelerationStructureSetGpuInstances(GfxTopLevelAccelerationStructure const &tlas, GfxBuffer const &instance_descs, uint32_t instance_count)
+    {
+        if(!top_level_acceleration_structure_handles_.has_handle(tlas.handle))
+            return GFX_SET_ERROR(kGfxResult_InvalidParameter, "Cannot set GPU instances on an invalid top level acceleration structure object");
+        TopLevelAccelerationStructure &gfx_tlas = top_level_acceleration_structures_[tlas];
+        gfx_tlas.gpu_instances_ = {};
+        gfx_tlas.gpu_instance_count_ = 0;
+        if(!instance_descs || instance_count == 0)
+            return kGfxResult_NoError;
+        if(!buffer_handles_.has_handle(instance_descs.handle))
+            return GFX_SET_ERROR(kGfxResult_InvalidParameter, "Cannot set GPU instances from an invalid buffer object");
+        if(instance_descs.cpu_access != kGfxCpuAccess_None)
+            return GFX_SET_ERROR(kGfxResult_InvalidParameter, "Cannot set GPU instances from a buffer object with CPU access");
+        if((uint64_t)instance_count * sizeof(D3D12_RAYTRACING_INSTANCE_DESC) > instance_descs.size)
+            return GFX_SET_ERROR(kGfxResult_InvalidParameter, "Cannot set %u GPU instances from a buffer object of %llu bytes", instance_count, instance_descs.size);
+        gfx_tlas.gpu_instances_ = instance_descs;
+        gfx_tlas.gpu_instance_count_ = instance_count;
+        return kGfxResult_NoError;
+    }
+
     GfxResult topLevelAccelerationStructureBuild(GfxTopLevelAccelerationStructure const &tlas, bool update)
     {
         if(dxr_device_ == nullptr || dxr_command_list_ == nullptr)
@@ -3659,19 +3730,53 @@ public:
             instance_desc.AccelerationStructure = gfx_buffer.resource_->GetGPUVirtualAddress() + gfx_buffer.data_offset_;
             instance_descs[instance_desc_count++] = instance_desc;
         }
-        if(instance_desc_count == 0)
+        uint32_t const gpu_instance_count = (buffer_handles_.has_handle(gfx_acceleration_structure.gpu_instances_.handle) ? gfx_acceleration_structure.gpu_instance_count_ : 0);
+        if((instance_desc_count + gpu_instance_count) == 0)
         {
             destroyBuffer(gfx_acceleration_structure.bvh_buffer_);
             gfx_acceleration_structure.bvh_buffer_ = {};
             return kGfxResult_NoError;
         }
+        D3D12_GPU_VIRTUAL_ADDRESS instance_descs_addr = gpu_addr;
+        if(gpu_instance_count > 0)
+        {
+            // Gather the CPU instance descs and the GPU ones into a single array
+            uint64_t const cpu_descs_size = (uint64_t)instance_desc_count * sizeof(D3D12_RAYTRACING_INSTANCE_DESC);
+            uint64_t const gpu_descs_size = (uint64_t)gpu_instance_count * sizeof(D3D12_RAYTRACING_INSTANCE_DESC);
+            if((cpu_descs_size + gpu_descs_size) > gfx_acceleration_structure.instance_desc_buffer_.size)
+            {
+                destroyBuffer(gfx_acceleration_structure.instance_desc_buffer_);
+                gfx_acceleration_structure.instance_desc_buffer_ = createBuffer(cpu_descs_size + gpu_descs_size, nullptr, kGfxCpuAccess_None);
+                if(!gfx_acceleration_structure.instance_desc_buffer_)
+                    return GFX_SET_ERROR(kGfxResult_OutOfMemory, "Unable to create acceleration structure instance buffer");
+                GFX_SNPRINTF(gfx_acceleration_structure.instance_desc_buffer_.name, sizeof(gfx_acceleration_structure.instance_desc_buffer_.name), "%s", "gfx_TlasInstanceDescs");
+                SetObjectName(buffers_[gfx_acceleration_structure.instance_desc_buffer_], gfx_acceleration_structure.instance_desc_buffer_.name);
+            }
+            Buffer &gfx_instance_descs = buffers_[gfx_acceleration_structure.instance_desc_buffer_];
+            Buffer &gfx_gpu_instances = buffers_[gfx_acceleration_structure.gpu_instances_];
+            Buffer const &gfx_constant_buffer = buffers_[constant_buffer_pool_[fence_index_]];
+            transitionResource(gfx_instance_descs, D3D12_RESOURCE_STATE_COPY_DEST);
+            transitionResource(gfx_gpu_instances, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            submitPipelineBarriers();
+            if(cpu_descs_size > 0)
+            {
+                command_list_->CopyBufferRegion(gfx_instance_descs.resource_, gfx_instance_descs.data_offset_,
+                                                gfx_constant_buffer.resource_, gpu_addr - gfx_constant_buffer.resource_->GetGPUVirtualAddress(), cpu_descs_size);
+            }
+            command_list_->CopyBufferRegion(gfx_instance_descs.resource_, gfx_instance_descs.data_offset_ + cpu_descs_size,
+                                            gfx_gpu_instances.resource_, gfx_gpu_instances.data_offset_, gpu_descs_size);
+            transitionResource(gfx_instance_descs, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            submitPipelineBarriers();
+            instance_descs_addr = gfx_instance_descs.resource_->GetGPUVirtualAddress() + gfx_instance_descs.data_offset_;
+        }
         D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS tlas_inputs = {};
         tlas_inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
         tlas_inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
-        tlas_inputs.NumDescs = instance_desc_count;
-        tlas_inputs.InstanceDescs = gpu_addr;
-        if(update && gfx_acceleration_structure.bvh_buffer_)
-            tlas_inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+        tlas_inputs.NumDescs = instance_desc_count + gpu_instance_count;
+        tlas_inputs.InstanceDescs = instance_descs_addr;
+        if(update && gfx_acceleration_structure.bvh_buffer_ && tlas_inputs.NumDescs == gfx_acceleration_structure.built_instance_desc_count_)
+            tlas_inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE; // update needs the same instance count
+        gfx_acceleration_structure.built_instance_desc_count_ = tlas_inputs.NumDescs;
         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO tlas_info = {};
         dxr_device_->GetRaytracingAccelerationStructurePrebuildInfo(&tlas_inputs, &tlas_info);
         uint64_t const scratch_data_size = GFX_MAX(tlas_info.ScratchDataSizeInBytes, tlas_info.UpdateScratchDataSizeInBytes);
@@ -5605,9 +5710,14 @@ public:
         }
         if(dbg_command_list_ != nullptr)
         {
+            // Buffer ranges (for example, pooled BLAS memory) share their parent's resource and resource state, so asserting each resource once is probably enough.
+            // Asserting per range makes the debug layer cost scale with the range count
+            asserted_resources_.clear();
             for(uint32_t i = 0; i < buffers_.size(); ++i)
             {
                 Buffer const &buffer = buffers_.data()[i];
+                if(!asserted_resources_.insert(buffer.resource_).second)
+                    continue; // already asserted
                 dbg_command_list_->AssertResourceState(buffer.resource_, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, *buffer.resource_state_);
             }
             for(uint32_t i = 0; i < textures_.size(); ++i)
@@ -6898,6 +7008,7 @@ private:
     void collect(TopLevelAccelerationStructure const &tlas)
     {
         destroyBuffer(tlas.bvh_buffer_);
+        destroyBuffer(tlas.instance_desc_buffer_);
     }
 
     void collect(Sbt const &sbt)
@@ -11428,6 +11539,13 @@ uint64_t gfxBottomLevelAccelerationStructureGetDataSize(GfxContext context, GfxB
     return gfx->getBottomLevelAccelerationStructureDataSize(blas);
 }
 
+uint64_t gfxBottomLevelAccelerationStructureGetGpuAddress(GfxContext context, GfxBottomLevelAccelerationStructure blas)
+{
+    GfxInternal *gfx = GfxInternal::GetGfx(context);
+    if(!gfx) return 0;  // invalid context
+    return gfx->getBottomLevelAccelerationStructureGpuAddress(blas);
+}
+
 GfxResult gfxBuildBottomLevelAccelerationStructures(GfxContext context, GfxBottomLevelAccelerationStructure const *blases, GfxBuildBottomLevelASFlags const *flags, uint32_t blas_count)
 {
     GfxInternal *gfx = GfxInternal::GetGfx(context);
@@ -11555,6 +11673,13 @@ GfxResult gfxTopLevelAccelerationStructureUpdate(GfxContext context, GfxTopLevel
     GfxInternal *gfx = GfxInternal::GetGfx(context);
     if(!gfx) return kGfxResult_InvalidParameter;
     return gfx->topLevelAccelerationStructureBuild(tlas, true);
+}
+
+GfxResult gfxTopLevelAccelerationStructureSetGpuInstances(GfxContext context, GfxTopLevelAccelerationStructure tlas, GfxBuffer instance_descs, uint32_t instance_count)
+{
+    GfxInternal *gfx = GfxInternal::GetGfx(context);
+    if(!gfx) return kGfxResult_InvalidParameter;
+    return gfx->topLevelAccelerationStructureSetGpuInstances(tlas, instance_descs, instance_count);
 }
 
 uint64_t gfxTopLevelAccelerationStructureGetDataSize(GfxContext context, GfxTopLevelAccelerationStructure tlas)
