@@ -10272,6 +10272,7 @@ private:
                             shader.shader_bytecode_ = bytecode_blob;
                             shader.shader_reflection_ = reflection;
                             shader_bytecode = bytecode_blob;
+                            if(dxc_source) dxc_source->Release();
                             reflection_blob->Release();
                             return; // done
                         }
