@@ -2172,7 +2172,6 @@ public:
         }
         if(command_list_ != nullptr)
         {
-            command_list_->ClearState(nullptr);
             command_list_->Release();
             command_list_ = nullptr;
         }
